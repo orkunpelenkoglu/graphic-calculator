@@ -1,0 +1,760 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Textbook Graph Maker</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:#06091a;font-family:Georgia,serif;min-height:100vh}
+  input[type=number]::-webkit-inner-spin-button,
+  input[type=number]::-webkit-outer-spin-button{opacity:1}
+  textarea{font-family:monospace}
+  ::-webkit-scrollbar{width:6px;height:6px}
+  ::-webkit-scrollbar-track{background:#0d1625}
+  ::-webkit-scrollbar-thumb{background:#334155;border-radius:3px}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useRef, useEffect, useCallback, useMemo } = React;
+
+const PALETTE = ["#1a6fdb","#e02020","#16a34a","#7c3aed","#ea7010","#0891b2","#111111"];
+const TRI_ORIG_COLOR = "#2563eb";
+const TRI_XFRM_COLOR = "#dc2626";
+
+function evalSafe(expr, x, logBase=10){
+  try{
+    const e=expr.replace(/\^/g,"**").replace(/(\d)(x)/g,"$1*x")
+      .replace(/\bsin\b/g,"Math.sin").replace(/\bcos\b/g,"Math.cos")
+      .replace(/\btan\b/g,"Math.tan").replace(/\bsqrt\b/g,"Math.sqrt")
+      .replace(/\babs\b/g,"Math.abs").replace(/\blog10\b/g,"Math.log10")
+      .replace(/\blogb\b/g,"((v)=>Math.log(v)/Math.log(_lb))")
+      .replace(/\blog\b/g,"Math.log").replace(/\bln\b/g,"Math.log")
+      .replace(/\bexp\b/g,"Math.exp").replace(/\bpi\b/g,"Math.PI")
+      .replace(/\be\b/g,"Math.E");
+    return new Function("x","_lb",`"use strict";return (${e})`)(x,logBase);
+  }catch{return NaN;}
+}
+
+function parsePoints(raw){
+  const pts=[];
+  const tokens=raw.replace(/\(/g," ").replace(/\)/g," ").split(/[;\n]+/).map(s=>s.trim()).filter(Boolean);
+  for(const tok of tokens){
+    const parts=tok.split(/[,\s]+/).map(s=>s.trim()).filter(Boolean);
+    if(parts.length>=2){const x=parseFloat(parts[0]),y=parseFloat(parts[1]);if(isFinite(x)&&isFinite(y))pts.push({x,y});}
+  }
+  return pts;
+}
+
+function niceStep(min,max){const raw=(max-min)/20,mag=Math.pow(10,Math.floor(Math.log10(raw))),norm=raw/mag;if(norm<1.5)return mag;if(norm<3.5)return 2*mag;if(norm<7.5)return 5*mag;return 10*mag;}
+function fmt(n){const r=Math.round(n*1e9)/1e9;return Number.isInteger(r)?String(r):String(+r.toPrecision(4));}
+function fmtRad(v){const PI=Math.PI,eps=1e-9,k=v/(PI/2),rk=Math.round(k);if(Math.abs(k-rk)>eps)return fmt(v);if(rk===0)return null;if(rk===2)return"π";if(rk===-2)return"−π";if(rk===4)return"2π";if(rk===-4)return"−2π";if(rk%2===0)return`${rk/2}π`;if(rk===1)return"π/2";if(rk===-1)return"−π/2";if(rk===3)return"3π/2";if(rk===-3)return"−3π/2";return`${rk}π/2`;}
+function logTicks(lo,hi){const minExp=Math.floor(Math.log10(lo)-1e-9),maxExp=Math.ceil(Math.log10(hi)+1e-9),major=[],minor=[];for(let e=minExp;e<=maxExp;e++){const v=Math.pow(10,e);if(v>=lo*0.9999&&v<=hi*1.0001)major.push(v);for(let m=2;m<=9;m++){const mv=m*v;if(mv>lo*0.9999&&mv<=hi*1.0001)minor.push(mv);}}return{major,minor};}
+function drawPow10(ctx,exp,cx,cy,sc,align="center",baseline="top"){const bf=`${Math.round(18*sc)}px serif`,sf=`${Math.round(12*sc)}px serif`;ctx.save();ctx.textBaseline="alphabetic";ctx.font=bf;const bw=ctx.measureText("10").width,bh=Math.round(18*sc);let sx=cx;if(align==="center")sx=cx-bw/2-ctx.measureText(String(exp)).width/2;else if(align==="right"){ctx.font=sf;sx=cx-bw-ctx.measureText(String(exp)).width;}let sy=cy;if(baseline==="top")sy=cy+bh*0.85;else if(baseline==="middle")sy=cy+bh*0.4;ctx.font=bf;ctx.fillText("10",sx,sy);ctx.font=sf;ctx.fillText(String(exp),sx+bw,sy-bh*0.35);ctx.restore();}
+function drawArrow(ctx,x,y,dir,s){ctx.save();ctx.fillStyle="#111";ctx.beginPath();const h=s,w=s*0.46;if(dir==="right"){ctx.moveTo(x,y);ctx.lineTo(x-h,y-w);ctx.lineTo(x-h,y+w);}else if(dir==="left"){ctx.moveTo(x,y);ctx.lineTo(x+h,y-w);ctx.lineTo(x+h,y+w);}else if(dir==="up"){ctx.moveTo(x,y);ctx.lineTo(x-w,y+h);ctx.lineTo(x+w,y+h);}else{ctx.moveTo(x,y);ctx.lineTo(x-w,y-h);ctx.lineTo(x+w,y-h);}ctx.closePath();ctx.fill();ctx.restore();}
+function xAtBdy(x0,y0,x1,y1,b){return x0+(b-y0)/(y1-y0)*(x1-x0);}
+
+// --- Inequality Parser ---
+function parseInequality(raw){
+  let s=raw.trim().replace(/≤/g,"<=").replace(/≥/g,">=").replace(/−/g,"-").replace(/\s+/g," ");
+  s=s.replace(/^[yY]\s*=\s*/,"").replace(/^[a-zA-Z_]\w*\s*\([^)]*\)\s*=\s*/,"");
+  const opMatch=s.match(/(<=|>=|<|>)/);
+  if(!opMatch)return null;
+  const op=opMatch[1],idx=s.indexOf(op);
+  let lhs=s.slice(0,idx).trim(),rhs=s.slice(idx+op.length).trim();
+  if(!lhs||!rhs)return null;
+  if(/^[yY]$/.test(lhs))return{lhs:"y",op,rhs,type:"y"};
+  if(/^[yY]$/.test(rhs)){const f=op==="<"?">":(op===">"?"<":(op==="<="?">=":(op===">="?"<=":op)));return{lhs:"y",op:f,rhs:lhs,type:"y"};}
+  if(/^[xX]$/.test(lhs)&&isFinite(parseFloat(rhs)))return{lhs:"x",op,rhs,type:"x"};
+  if(/^[xX]$/.test(rhs)&&isFinite(parseFloat(lhs))){const f=op==="<"?">":(op===">"?"<":(op==="<="?">=":(op===">="?"<=":op)));return{lhs:"x",op:f,rhs:lhs,type:"x"};}
+  return{lhs:"y",op,rhs:lhs!=="y"&&rhs!=="y"?rhs:lhs,type:"y"};
+}
+function satisfiesInequality(ineq,x,y,logBase){
+  if(ineq.type==="x"){const c=parseFloat(ineq.rhs);if(!isFinite(c))return false;if(ineq.op==="<")return x<c;if(ineq.op===">")return x>c;if(ineq.op==="<=")return x<=c;if(ineq.op===">=")return x>=c;}
+  const fy=evalSafe(ineq.rhs,x,logBase);if(!isFinite(fy))return false;
+  if(ineq.op==="<")return y<fy;if(ineq.op===">")return y>fy;if(ineq.op==="<=")return y<=fy;if(ineq.op===">=")return y>=fy;return false;
+}
+
+// --- Piecewise Parser ---
+function isPiecewise(raw){
+  const s=raw.trim().replace(/^[a-zA-Z_]\w*\s*\([^)]*\)\s*=\s*/,"").replace(/^[yY]\s*=\s*/,"").trim();
+  if(s.startsWith("{"))return true;
+  const lines=s.split(/\n/).map(l=>l.trim()).filter(Boolean);
+  return lines.length>=2&&lines.some(l=>/\bif\b|<=|>=|<|>/.test(l));
+}
+function parseCondition(cond){
+  const s=cond.replace(/≤/g,"<=").replace(/≥/g,">=").replace(/−/g,"-").replace(/\bpi\b/g,String(Math.PI)).trim();
+  const double=s.match(/^(-?[\d.eE+\-]+)\s*(<=?|>=?)\s*x\s*(<=?|>=?)\s*(-?[\d.eE+\-]+)$/i);
+  if(double){const[,a,op1,,b]=double;const na=parseFloat(a),nb=parseFloat(b);const loInc=op1.includes("="),hiInc=double[3].includes("=");return nb>=na?{lo:na,loInc,hi:nb,hiInc}:{lo:nb,loInc:hiInc,hi:na,hiInc:loInc};}
+  const single=s.match(/^x\s*(<=?|>=?|=)\s*(-?[\d.eE+\-]+)$/i)||s.match(/^(-?[\d.eE+\-]+)\s*(<=?|>=?|=)\s*x$/i);
+  if(single){let op,num;if(/^x/i.test(s)){[,op,num]=s.match(/^x\s*(<=?|>=?|=)\s*(-?[\d.eE+\-]+)$/i);}else{const m=s.match(/^(-?[\d.eE+\-]+)\s*(<=?|>=?|=)\s*x$/i);num=m[1];op=m[2];op=op==="<"?">":(op===">"?"<":(op==="<="?">=":(op===">="?"<=":op)));}const n=parseFloat(num);const inc=op.includes("=");if(op.startsWith("<"))return{lo:-Infinity,loInc:true,hi:n,hiInc:inc};if(op.startsWith(">"))return{lo:n,loInc:inc,hi:Infinity,hiInc:true};if(op==="=")return{lo:n,loInc:true,hi:n,hiInc:true};}
+  return null;
+}
+function parsePiecewise(raw){
+  let s=raw.trim().replace(/^[a-zA-Z_]\w*\s*\([^)]*\)\s*=\s*/,"").replace(/^[yY]\s*=\s*/,"").replace(/^f\s*=\s*/i,"").trim();
+  if(s.startsWith("{"))s=s.slice(1);if(s.endsWith("}"))s=s.slice(0,-1);s=s.trim();
+  const pieces=[];
+  for(const piece of s.split(/\n|;/).map(p=>p.trim()).filter(Boolean)){
+    const ifMatch=piece.match(/^(.+?)\s+if\s+(.+)$/i);
+    const commaMatch=piece.match(/^(.+?),\s*(.+)$/);
+    let expr,condStr;
+    if(ifMatch){[,expr,condStr]=ifMatch;}
+    else if(commaMatch){const[,a,b]=commaMatch;if(/x/i.test(b)&&/[<>=]/.test(b)){expr=a;condStr=b;}else if(/x/i.test(a)&&/[<>=]/.test(a)){expr=b;condStr=a;}else{expr=a;condStr=b;}}
+    else continue;
+    const cond=parseCondition(condStr.trim());
+    if(cond&&expr.trim())pieces.push({expr:expr.trim(),...cond});
+  }
+  return pieces.length?pieces:null;
+}
+function evalPiecewise(pieces,x,logBase=10){
+  for(const{expr,lo,loInc,hi,hiInc}of pieces){if((loInc?x>=lo:x>lo)&&(hiInc?x<=hi:x<hi))return evalSafe(expr,x,logBase);}
+  return NaN;
+}
+
+// --- Renderers ---
+function drawCurveFromFn(ctx,evalFn,color,sc,toC,logX,logY,safeYMin,safeYMax,safeXMin,safeXMax,logXMin,logXMax,dashed=false){
+  ctx.save();ctx.strokeStyle=color;ctx.lineWidth=2.4*sc;ctx.lineJoin="round";ctx.lineCap="round";
+  if(dashed)ctx.setLineDash([8*sc,5*sc]);else ctx.setLineDash([]);
+  const SAMPLES=2000,DISC_THR=(safeYMax-safeYMin)*1.5;
+  const segments=[];let seg=[],prevMX=null,prevMY=null;
+  const flush=()=>{if(seg.length>=2)segments.push(seg);seg=[];};
+  for(let i=0;i<=SAMPLES;i++){
+    const mx=logX?Math.pow(10,logXMin+(i/SAMPLES)*(logXMax-logXMin)):safeXMin+(i/SAMPLES)*(safeXMax-safeXMin);
+    const my=evalFn(mx);
+    if(logY&&(my<=0||!isFinite(my))){flush();prevMX=null;prevMY=null;continue;}
+    if(!isFinite(my)){flush();prevMX=null;prevMY=null;continue;}
+    if(prevMY!==null&&Math.abs(my-prevMY)>DISC_THR){flush();prevMX=null;prevMY=null;}
+    const inside=my>=safeYMin&&my<=safeYMax,pv=prevMY!==null&&isFinite(prevMY),pi2=pv&&prevMY>=safeYMin&&prevMY<=safeYMax;
+    if(pv){
+      if(pi2&&my>safeYMax){seg.push(toC(xAtBdy(prevMX,prevMY,mx,my,safeYMax),safeYMax));flush();prevMX=mx;prevMY=my;continue;}
+      if(pi2&&my<safeYMin){seg.push(toC(xAtBdy(prevMX,prevMY,mx,my,safeYMin),safeYMin));flush();prevMX=mx;prevMY=my;continue;}
+      if(!pi2&&prevMY>safeYMax&&inside)seg=[toC(xAtBdy(prevMX,prevMY,mx,my,safeYMax),safeYMax)];
+      if(!pi2&&prevMY<safeYMin&&inside)seg=[toC(xAtBdy(prevMX,prevMY,mx,my,safeYMin),safeYMin)];
+    }
+    if(inside)seg.push(toC(mx,my));
+    prevMX=mx;prevMY=my;
+  }
+  flush();
+  for(const s of segments){ctx.beginPath();ctx.moveTo(s[0][0],s[0][1]);for(let k=1;k<s.length;k++)ctx.lineTo(s[k][0],s[k][1]);ctx.stroke();}
+  ctx.restore();
+}
+
+function drawCurve(ctx,expr,color,sc,toC,logX,logY,safeYMin,safeYMax,logYMin,logYMax,domainMin,domainMax,safeXMin,safeXMax,logXMin,logXMax,logBase,dashed=false){
+  if(!expr.trim())return;
+  const dMin=domainMin!==""&&isFinite(Number(domainMin))?Number(domainMin):null;
+  const dMax=domainMax!==""&&isFinite(Number(domainMax))?Number(domainMax):null;
+  const lo=dMin!==null?Math.max(dMin,safeXMin):safeXMin;
+  const hi=dMax!==null?Math.min(dMax,safeXMax):safeXMax;
+  if(lo>=hi)return;
+  drawCurveFromFn(ctx,x=>{if(x<lo||x>hi)return NaN;return evalSafe(expr,x,logBase);},color,sc,toC,logX,logY,safeYMin,safeYMax,lo,hi,logXMin,logXMax,dashed);
+}
+
+function drawPiecewiseCurve(ctx,pieces,color,sc,toC,logX,logY,safeYMin,safeYMax,safeXMin,safeXMax,logXMin,logXMax,logBase){
+  for(const piece of pieces){
+    const{expr,lo,loInc,hi,hiInc}=piece;
+    const visLo=Math.max(lo===-Infinity?safeXMin:lo,safeXMin);
+    const visHi=Math.min(hi===Infinity?safeXMax:hi,safeXMax);
+    if(visLo>visHi)continue;
+    drawCurveFromFn(ctx,x=>{const loOk=loInc?x>=lo:x>lo,hiOk=hiInc?x<=hi:x<hi;return(loOk&&hiOk)?evalSafe(expr,x,logBase):NaN;},color,sc,toC,logX,logY,safeYMin,safeYMax,visLo,visHi,logXMin,logXMax);
+    for(const{x:ex,inc}of[{x:lo,inc:loInc},{x:hi,inc:hiInc}].filter(e=>isFinite(e.x)&&e.x>=safeXMin&&e.x<=safeXMax)){
+      const ey=evalSafe(expr,ex,logBase);
+      if(!isFinite(ey)||ey<safeYMin||ey>safeYMax)continue;
+      const[cx,cy]=toC(ex,ey);const r=4.5*sc;
+      ctx.save();ctx.lineWidth=2*sc;ctx.strokeStyle=color;ctx.beginPath();ctx.arc(cx,cy,r,0,Math.PI*2);
+      if(inc){ctx.fillStyle=color;ctx.fill();}else{ctx.fillStyle="#ffffff";ctx.fill();ctx.stroke();}
+      ctx.restore();
+    }
+  }
+}
+
+function drawInequality(ctx,ineq,color,opacity,sc,toC,PAD_L,PAD_T,plotW,plotH,safeXMin,safeXMax,safeYMin,safeYMax,logXMin,logXMax,logX,logY,logBase){
+  if(!ineq||!ineq.op)return;
+  const dashed=ineq.op==="<"||ineq.op===">";
+  const shadeAbove=ineq.op===">"||ineq.op===">=";
+  ctx.save();ctx.beginPath();ctx.rect(PAD_L,PAD_T,plotW,plotH);ctx.clip();
+  if(ineq.type==="x"){
+    const c=parseFloat(ineq.rhs);if(!isFinite(c)){ctx.restore();return;}
+    const[cx]=toC(c,safeYMin);const shadeRight=ineq.op===">"||ineq.op===">=";
+    ctx.globalAlpha=opacity;ctx.fillStyle=color;
+    if(shadeRight)ctx.fillRect(cx,PAD_T,PAD_L+plotW-cx,plotH);else ctx.fillRect(PAD_L,PAD_T,cx-PAD_L,plotH);
+    ctx.globalAlpha=1;ctx.strokeStyle=color;ctx.lineWidth=2.4*sc;
+    if(dashed)ctx.setLineDash([8*sc,5*sc]);else ctx.setLineDash([]);
+    ctx.beginPath();ctx.moveTo(cx,PAD_T);ctx.lineTo(cx,PAD_T+plotH);ctx.stroke();
+    ctx.restore();return;
+  }
+  const COLS=Math.ceil(plotW);
+  ctx.globalAlpha=opacity;ctx.fillStyle=color;
+  for(let col=0;col<=COLS;col++){
+    const canvX=PAD_L+(col/COLS)*plotW;
+    const mx=logX?Math.pow(10,logXMin+(col/COLS)*(logXMax-logXMin)):safeXMin+(col/COLS)*(safeXMax-safeXMin);
+    const fy=evalSafe(ineq.rhs,mx,logBase);if(!isFinite(fy))continue;
+    const[,bY]=toC(mx,fy);const cBY=Math.max(PAD_T,Math.min(PAD_T+plotH,bY));
+    if(shadeAbove){const fH=cBY-PAD_T;if(fH>0)ctx.fillRect(canvX,PAD_T,1.5,fH);}
+    else{const fH=(PAD_T+plotH)-cBY;if(fH>0)ctx.fillRect(canvX,cBY,1.5,fH);}
+  }
+  ctx.globalAlpha=1;ctx.restore();
+  ctx.save();ctx.beginPath();ctx.rect(PAD_L,PAD_T,plotW,plotH);ctx.clip();
+  drawCurveFromFn(ctx,x=>evalSafe(ineq.rhs,x,logBase),color,sc,toC,logX,logY,safeYMin,safeYMax,safeXMin,safeXMax,logXMin,logXMax,dashed);
+  ctx.restore();
+}
+
+function drawInequalityIntersection(ctx,ineqs,sc,toC,PAD_L,PAD_T,plotW,plotH,safeXMin,safeXMax,safeYMin,safeYMax,logXMin,logXMax,logYMin,logYMax,logX,logY,logBase){
+  const active=ineqs.filter(q=>q.visible&&q.parsed&&!q.error);
+  if(!active.length)return;
+  for(const ineq of active)drawInequality(ctx,ineq.parsed,ineq.color,ineq.opacity,sc,toC,PAD_L,PAD_T,plotW,plotH,safeXMin,safeXMax,safeYMin,safeYMax,logXMin,logXMax,logX,logY,logBase);
+  if(active.length>=2){
+    const W=Math.ceil(plotW),H=Math.ceil(plotH),STEP=2;
+    ctx.save();ctx.beginPath();ctx.rect(PAD_L,PAD_T,plotW,plotH);ctx.clip();
+    for(let col=0;col<W;col+=STEP){
+      const mx=logX?Math.pow(10,logXMin+(col/W)*(logXMax-logXMin)):safeXMin+(col/W)*(safeXMax-safeXMin);
+      for(let row=0;row<H;row+=STEP){
+        const my=logY?Math.pow(10,logYMin+((H-row)/H)*(logYMax-logYMin)):safeYMin+((H-row)/H)*(safeYMax-safeYMin);
+        if(active.every(q=>satisfiesInequality(q.parsed,mx,my,logBase))){ctx.fillStyle="rgba(0,0,0,0.18)";ctx.fillRect(PAD_L+col,PAD_T+row,STEP,STEP);}
+      }
+    }
+    ctx.restore();
+  }
+}
+
+function drawPointSet(ctx,points,color,shape,size,showLabels,sc,toC,safeXMin,safeXMax,safeYMin,safeYMax){
+  if(!points.length)return;const r=size*sc;
+  ctx.save();ctx.fillStyle=color;ctx.strokeStyle="#fff";ctx.lineWidth=1.5*sc;
+  points.forEach(({x,y})=>{
+    if(x<safeXMin||x>safeXMax||y<safeYMin||y>safeYMax)return;
+    const[cx,cy]=toC(x,y);ctx.beginPath();
+    if(shape==="circle"){ctx.arc(cx,cy,r,0,Math.PI*2);ctx.fill();ctx.stroke();}
+    else if(shape==="square"){ctx.rect(cx-r,cy-r,r*2,r*2);ctx.fill();ctx.stroke();}
+    else if(shape==="diamond"){ctx.moveTo(cx,cy-r*1.3);ctx.lineTo(cx+r*1.1,cy);ctx.lineTo(cx,cy+r*1.3);ctx.lineTo(cx-r*1.1,cy);ctx.closePath();ctx.fill();ctx.stroke();}
+    else if(shape==="cross"){ctx.strokeStyle=color;ctx.lineWidth=2.5*sc;ctx.moveTo(cx-r,cy);ctx.lineTo(cx+r,cy);ctx.moveTo(cx,cy-r);ctx.lineTo(cx,cy+r);ctx.stroke();ctx.strokeStyle="#fff";ctx.lineWidth=1.5*sc;}
+    else if(shape==="triangle"){ctx.moveTo(cx,cy-r*1.3);ctx.lineTo(cx+r*1.1,cy+r*0.8);ctx.lineTo(cx-r*1.1,cy+r*0.8);ctx.closePath();ctx.fill();ctx.stroke();}
+    if(showLabels){ctx.font=`${Math.round(13*sc)}px serif`;ctx.fillStyle=color;ctx.textAlign="left";ctx.textBaseline="bottom";ctx.fillText(`(${fmt(x)}, ${fmt(y)})`,cx+r+3*sc,cy-2*sc);}
+  });
+  ctx.restore();
+}
+
+function applyTransform(pts,type,params){
+  return pts.map(({x,y})=>{
+    switch(type){
+      case"translate":return{x:x+Number(params.tx||0),y:y+Number(params.ty||0)};
+      case"reflect_x":return{x,y:-y};case"reflect_y":return{x:-x,y};
+      case"reflect_yx":return{x:y,y:x};case"reflect_ynx":return{x:-y,y:-x};
+      case"reflect_vline":return{x:2*Number(params.hval||0)-x,y};
+      case"reflect_hline":return{x,y:2*Number(params.vval||0)-y};
+      case"rotate":{const cx=Number(params.cx||0),cy=Number(params.cy||0),rad=Number(params.angle||0)*Math.PI/180,dx=x-cx,dy=y-cy;return{x:cx+dx*Math.cos(rad)-dy*Math.sin(rad),y:cy+dx*Math.sin(rad)+dy*Math.cos(rad)};}
+      default:return{x,y};
+    }
+  });
+}
+
+function drawTriangle(ctx,pts,color,alpha,sc,toC,label,showCoords,filled=false){
+  if(pts.length<3)return;
+  const[A,B,C]=pts.map(p=>toC(p.x,p.y));
+  ctx.save();
+  if(filled){ctx.globalAlpha=0.13*alpha;ctx.fillStyle=color;ctx.beginPath();ctx.moveTo(A[0],A[1]);ctx.lineTo(B[0],B[1]);ctx.lineTo(C[0],C[1]);ctx.closePath();ctx.fill();}
+  ctx.globalAlpha=alpha;ctx.strokeStyle=color;ctx.lineWidth=2.5*sc;ctx.lineJoin="round";ctx.setLineDash([]);
+  ctx.beginPath();ctx.moveTo(A[0],A[1]);ctx.lineTo(B[0],B[1]);ctx.lineTo(C[0],C[1]);ctx.closePath();ctx.stroke();
+  ["A","B","C"].forEach((lbl,i)=>{
+    const[cvX,cvY]=[A,B,C][i];
+    ctx.fillStyle=color;ctx.globalAlpha=alpha;ctx.beginPath();ctx.arc(cvX,cvY,5*sc,0,Math.PI*2);ctx.fill();
+    const lname=label?`${label}${lbl}`:lbl;
+    ctx.font=`bold ${Math.round(15*sc)}px serif`;
+    ctx.fillStyle="#fff";ctx.globalAlpha=0.7*alpha;ctx.textAlign="left";ctx.textBaseline="middle";ctx.fillText(lname,cvX+8*sc+1,cvY-10*sc+1);
+    ctx.fillStyle=color;ctx.globalAlpha=alpha;ctx.fillText(lname,cvX+8*sc,cvY-10*sc);
+    if(showCoords){ctx.font=`${Math.round(11*sc)}px serif`;ctx.fillStyle=color;ctx.globalAlpha=alpha*0.85;ctx.fillText(`(${fmt(pts[i].x)}, ${fmt(pts[i].y)})`,cvX+8*sc,cvY-10*sc+13*sc);}
+  });
+  ctx.restore();
+}
+
+function drawGraph({canvas,fns,pts,ineqs,xMin,xMax,yMin,yMax,showGrid,gridStep,showZero,showNumbers,showAxes,radianMode,logX,logY,logBase=10,tickStep="1",labelFontSize="auto",sc=1,triVerts,triXfrm,showTriCoords,triActive}){
+  const ctx=canvas.getContext("2d");
+  const W=canvas.width,H=canvas.height;
+  const ARROW=11*sc,OVER=18*sc;
+  const PAD_L=82*sc,PAD_R=52*sc,PAD_T=52*sc,PAD_B=68*sc;
+  const plotW=W-PAD_L-PAD_R,plotH=H-PAD_T-PAD_B;
+  const safeXMin=logX?Math.max(xMin,1e-10):xMin,safeXMax=logX?Math.max(xMax,safeXMin*10):xMax;
+  const safeYMin=logY?Math.max(yMin,1e-10):yMin,safeYMax=logY?Math.max(yMax,safeYMin*10):yMax;
+  const logXMin=logX?Math.log10(safeXMin):0,logXMax=logX?Math.log10(safeXMax):0;
+  const logYMin=logY?Math.log10(safeYMin):0,logYMax=logY?Math.log10(safeYMax):0;
+  function toC(mx,my){
+    const px=logX?PAD_L+(Math.log10(Math.max(mx,1e-300))-logXMin)/(logXMax-logXMin)*plotW:PAD_L+(mx-safeXMin)/(safeXMax-safeXMin)*plotW;
+    const py=logY?PAD_T+plotH-(Math.log10(Math.max(my,1e-300))-logYMin)/(logYMax-logYMin)*plotH:PAD_T+plotH-(my-safeYMin)/(safeYMax-safeYMin)*plotH;
+    return[px,py];
+  }
+  ctx.clearRect(0,0,W,H);ctx.fillStyle="#ffffff";ctx.fillRect(0,0,W,H);
+  const _ts=tickStep!==""&&isFinite(Number(tickStep))&&Number(tickStep)>0?Number(tickStep):null;
+  const xStep=_ts??niceStep(safeXMin,safeXMax),yStep=_ts??niceStep(safeYMin,safeYMax);
+  const xTickStep=radianMode?(()=>{const PI=Math.PI,b=PI/2,c=Math.round((safeXMax-safeXMin)/b);return c<=20?b:c<=40?PI:2*PI;})():xStep;
+  if(showGrid){
+    const _gs=gridStep!==""&&isFinite(Number(gridStep))&&Number(gridStep)>0?Number(gridStep):null;
+    const gxStep=_gs??xStep,gyStep=_gs??yStep;
+    ctx.save();ctx.strokeStyle="#8fa3bf";ctx.lineWidth=1.5*sc;
+    if(logX){const{major,minor}=logTicks(safeXMin,safeXMax);[...major,...minor].forEach(v=>{const[cx]=toC(v,safeYMin);ctx.beginPath();ctx.moveTo(cx,PAD_T);ctx.lineTo(cx,PAD_T+plotH);ctx.stroke();});}
+    else{for(let v=Math.ceil(safeXMin/gxStep)*gxStep;v<=safeXMax+1e-9;v+=gxStep){const[cx]=toC(v,0);ctx.beginPath();ctx.moveTo(cx,PAD_T);ctx.lineTo(cx,PAD_T+plotH);ctx.stroke();}}
+    if(logY){const{major,minor}=logTicks(safeYMin,safeYMax);[...major,...minor].forEach(v=>{const[,cy]=toC(safeXMin,v);ctx.beginPath();ctx.moveTo(PAD_L,cy);ctx.lineTo(PAD_L+plotW,cy);ctx.stroke();});}
+    else{for(let v=Math.ceil(safeYMin/gyStep)*gyStep;v<=safeYMax+1e-9;v+=gyStep){const[,cy]=toC(0,v);ctx.beginPath();ctx.moveTo(PAD_L,cy);ctx.lineTo(PAD_L+plotW,cy);ctx.stroke();}}
+    ctx.restore();
+  }
+  const originX=logX?safeXMin:0,originY=logY?safeYMin:0;
+  const[ox0,oy0]=toC(originX,originY);
+  const axX=Math.max(PAD_L,Math.min(PAD_L+plotW,ox0)),axY=Math.max(PAD_T,Math.min(PAD_T+plotH,oy0));
+  if(showAxes){
+    ctx.save();ctx.strokeStyle="#111";ctx.lineWidth=1.7*sc;
+    ctx.beginPath();ctx.moveTo(PAD_L-OVER,axY);ctx.lineTo(PAD_L+plotW+OVER,axY);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(axX,PAD_T+plotH+OVER);ctx.lineTo(axX,PAD_T-OVER);ctx.stroke();
+    drawArrow(ctx,PAD_L+plotW+OVER,axY,"right",ARROW);drawArrow(ctx,PAD_L-OVER,axY,"left",ARROW);
+    drawArrow(ctx,axX,PAD_T-OVER,"up",ARROW);drawArrow(ctx,axX,PAD_T+plotH+OVER,"down",ARROW);
+    ctx.restore();
+    ctx.save();ctx.font=`italic ${Math.round(26*sc)}px serif`;ctx.fillStyle="#111";
+    ctx.textAlign="left";ctx.textBaseline="middle";ctx.fillText("x",PAD_L+plotW+OVER+4*sc,axY);
+    ctx.textAlign="center";ctx.textBaseline="bottom";ctx.fillText("y",axX,PAD_T-OVER-2*sc);ctx.restore();
+  }
+  const xTC=logX?logTicks(safeXMin,safeXMax).major.length:Math.floor((safeXMax-safeXMin)/xStep)+1;
+  const yTC=logY?logTicks(safeYMin,safeYMax).major.length:Math.floor((safeYMax-safeYMin)/yStep)+1;
+  const mT=Math.max(xTC,yTC,1);
+  const autoPx=Math.round(sc*Math.min(28,Math.max(16,28-(mT-3)*0.7)));
+  const dynFS=(labelFontSize!=="auto"&&Number(labelFontSize)>0?Math.round(Number(labelFontSize)*sc):null)??autoPx;
+  const nf=`${dynFS}px serif`;const tl=5.5*sc,ng=4*sc;
+  ctx.save();ctx.font=nf;ctx.fillStyle="#1a1a1a";ctx.strokeStyle="#444";ctx.lineWidth=1.2*sc;
+  if(logX){const{major,minor}=logTicks(safeXMin,safeXMax);minor.forEach(v=>{const[cx]=toC(v,originY);if(showAxes&&showNumbers){ctx.beginPath();ctx.moveTo(cx,axY-tl*0.6);ctx.lineTo(cx,axY+tl*0.6);ctx.stroke();}});major.forEach(v=>{const[cx]=toC(v,originY);if(showAxes&&showNumbers){ctx.beginPath();ctx.moveTo(cx,axY-tl);ctx.lineTo(cx,axY+tl);ctx.stroke();drawPow10(ctx,Math.round(Math.log10(v)),cx,axY+tl+ng,sc,"center","top");}});}
+  else{ctx.textAlign="center";ctx.textBaseline="top";for(let v=Math.ceil(safeXMin/xTickStep)*xTickStep;v<=safeXMax+1e-9;v+=xTickStep){const rv=Math.round(v*1e12)/1e12;if(Math.abs(rv)<xTickStep*0.01)continue;const[cx]=toC(rv,0);if(showAxes&&showNumbers){ctx.beginPath();ctx.moveTo(cx,axY-tl);ctx.lineTo(cx,axY+tl);ctx.stroke();const lbl=radianMode?fmtRad(rv):fmt(rv);if(lbl)ctx.fillText(lbl,cx,axY+tl+ng);}}}
+  ctx.textAlign="right";ctx.textBaseline="middle";
+  if(logY){const{major,minor}=logTicks(safeYMin,safeYMax);minor.forEach(v=>{const[,cy]=toC(originX,v);if(showAxes&&showNumbers){ctx.beginPath();ctx.moveTo(axX-tl*0.6,cy);ctx.lineTo(axX+tl*0.6,cy);ctx.stroke();}});major.forEach(v=>{const[,cy]=toC(originX,v);if(showAxes&&showNumbers){ctx.beginPath();ctx.moveTo(axX-tl,cy);ctx.lineTo(axX+tl,cy);ctx.stroke();drawPow10(ctx,Math.round(Math.log10(v)),axX-tl-ng,cy,sc,"right","middle");}});}
+  else{for(let v=Math.ceil(safeYMin/yStep)*yStep;v<=safeYMax+1e-9;v+=yStep){const rv=Math.round(v*1e9)/1e9;if(Math.abs(rv)<yStep*0.01)continue;const[,cy]=toC(0,rv);if(showAxes&&showNumbers){ctx.beginPath();ctx.moveTo(axX-tl,cy);ctx.lineTo(axX+tl,cy);ctx.stroke();ctx.fillText(fmt(rv),axX-tl-ng,cy);}}}
+  if(showZero&&showNumbers&&!logX&&!logY){if(ox0>=PAD_L&&ox0<=PAD_L+plotW&&oy0>=PAD_T&&oy0<=PAD_T+plotH){ctx.textAlign="right";ctx.textBaseline="top";ctx.fillText("0",axX-ng,axY+ng);}}
+  ctx.restore();
+  if(ineqs&&ineqs.length>0)drawInequalityIntersection(ctx,ineqs,sc,toC,PAD_L,PAD_T,plotW,plotH,safeXMin,safeXMax,safeYMin,safeYMax,logXMin,logXMax,logYMin,logYMax,logX,logY,logBase);
+  fns.forEach(fn=>{
+    if(!fn.visible)return;
+    if(fn.vertical){if(fn.vertVal<safeXMin||fn.vertVal>safeXMax)return;const[cx]=toC(fn.vertVal,0);ctx.save();ctx.strokeStyle=fn.color;ctx.lineWidth=2.4*sc;ctx.lineCap="round";ctx.setLineDash([]);ctx.beginPath();ctx.moveTo(cx,PAD_T);ctx.lineTo(cx,PAD_T+plotH);ctx.stroke();ctx.restore();}
+    else if(fn.pieces)drawPiecewiseCurve(ctx,fn.pieces,fn.color,sc,toC,logX,logY,safeYMin,safeYMax,safeXMin,safeXMax,logXMin,logXMax,logBase);
+    else drawCurve(ctx,fn.expr,fn.color,sc,toC,logX,logY,safeYMin,safeYMax,logYMin,logYMax,fn.domainMin??"",fn.domainMax??"",safeXMin,safeXMax,logXMin,logXMax,logBase);
+  });
+  pts.forEach(ps=>{if(!ps.visible)return;drawPointSet(ctx,ps.parsedPoints,ps.color,ps.shape,ps.size,ps.showLabels,sc,toC,safeXMin,safeXMax,safeYMin,safeYMax);});
+  if(triActive&&triVerts&&triVerts.every(v=>isFinite(v.x)&&isFinite(v.y))){
+    drawTriangle(ctx,triVerts,TRI_ORIG_COLOR,1,sc,toC,"",showTriCoords,true);
+    if(triXfrm&&triXfrm.every(v=>isFinite(v.x)&&isFinite(v.y)))drawTriangle(ctx,triXfrm,TRI_XFRM_COLOR,1,sc,toC,"′",showTriCoords,true);
+  }
+}
+
+// --- UI ---
+function Pill({on,onClick,activeColor="#60a5fa",children}){
+  return React.createElement("button",{onClick,style:{display:"flex",alignItems:"center",gap:5,background:on?`${activeColor}20`:"#0d1625",border:`1.5px solid ${on?activeColor:"#1e3050"}`,borderRadius:8,padding:"6px 10px",cursor:"pointer",color:on?activeColor:"#3d5068",fontSize:11,fontFamily:"monospace",whiteSpace:"nowrap"}},children);
+}
+
+const SHAPES=["circle","square","diamond","triangle","cross"];
+const SHAPE_ICONS={circle:"●",square:"■",diamond:"◆",triangle:"▲",cross:"✕"};
+let nextId=1;
+const mkFn=(expr="",ci=0)=>({id:nextId++,expr,input:expr,color:PALETTE[ci%PALETTE.length],visible:true,error:false,pieces:null,domainMin:"",domainMax:""});
+const mkPt=(ci=0)=>({id:nextId++,raw:"",color:PALETTE[ci%PALETTE.length],shape:"circle",size:5,showLabels:false,visible:true,parsedPoints:[],error:false});
+const mkIneq=(ci=0)=>({id:nextId++,input:"",color:PALETTE[ci%PALETTE.length],opacity:0.28,visible:true,parsed:null,error:false,errorMsg:""});
+const DEFAULT_VERTS=[{x:-3,y:-2},{x:3,y:-2},{x:0,y:3}];
+const INEQ_PRESETS=[{label:"y > x",expr:"y > x"},{label:"y ≤ x²",expr:"y <= x^2"},{label:"x < 2",expr:"x < 2"},{label:"y ≥ sin(x)",expr:"y >= sin(x)"},{label:"y < |x|",expr:"y < abs(x)"}];
+const XFORM_OPTIONS=[{val:"none",label:"None"},{val:"translate",label:"Translate"},{val:"reflect_x",label:"Reflect x-axis"},{val:"reflect_y",label:"Reflect y-axis"},{val:"reflect_yx",label:"Reflect y=x"},{val:"reflect_ynx",label:"Reflect y=−x"},{val:"reflect_vline",label:"Reflect x=c"},{val:"reflect_hline",label:"Reflect y=c"},{val:"rotate",label:"Rotate"}];
+const ANGLES=[{val:"90",label:"90°"},{val:"180",label:"180°"},{val:"270",label:"270°"},{val:"45",label:"45°"},{val:"-90",label:"−90°"}];
+const VERT_LABELS=["A","B","C"];
+
+function App(){
+  const[fns,setFns]=useState([mkFn("sin(x)",0),mkFn("cos(x)",1)]);
+  const[pts,setPts]=useState([]);
+  const[ineqs,setIneqs]=useState([]);
+  const[activeTab,setActiveTab]=useState("functions");
+  const[xMin,setXMin]=useState(-7);const[xMax,setXMax]=useState(7);
+  const[yMin,setYMin]=useState(-4);const[yMax,setYMax]=useState(4);
+  const[showGrid,setShowGrid]=useState(true);const[gridStep]=useState("1");
+  const[showZero,setShowZero]=useState(false);const[showNumbers,setShowNumbers]=useState(true);
+  const[showAxes,setShowAxes]=useState(true);const[radianMode,setRadianMode]=useState(false);
+  const[logX,setLogX]=useState(false);const[logY,setLogY]=useState(false);const[logBase]=useState(10);
+  const[tickStep,setTickStep]=useState("1");const[labelFontSize,setLabelFontSize]=useState("auto");
+  const[hover,setHover]=useState(null);
+  const canvasRef=useRef();
+  const[triActive,setTriActive]=useState(false);
+  const[triVerts,setTriVerts]=useState(DEFAULT_VERTS.map(v=>({...v})));
+  const[triVertInputs,setTriVertInputs]=useState(DEFAULT_VERTS.map(v=>({x:String(v.x),y:String(v.y)})));
+  const[xformType,setXformType]=useState("none");
+  const[xformParams,setXformParams]=useState({tx:"2",ty:"1",hval:"2",vval:"2",angle:"90",cx:"0",cy:"0"});
+  const[showTriCoords,setShowTriCoords]=useState(true);
+  const[draggingVert,setDraggingVert]=useState(null);
+
+  const triXfrm=useMemo(()=>xformType==="none"?null:applyTransform(triVerts,xformType,xformParams),[triVerts,xformType,xformParams]);
+  const fnKey=fns.map(f=>f.expr+f.color+(f.visible?1:0)+(f.pieces?"P":"")+f.domainMin+f.domainMax).join("|");
+  const ptKey=pts.map(p=>p.raw+p.color+p.shape+p.size+(p.visible?1:0)+(p.showLabels?1:0)).join("|");
+  const iqKey=ineqs.map(q=>(q.input||"")+q.color+q.opacity+(q.visible?1:0)).join("|");
+  const triKey=JSON.stringify(triVerts)+xformType+JSON.stringify(xformParams)+(triActive?"1":"0")+showTriCoords;
+
+  useEffect(()=>{
+    const c=canvasRef.current;if(!c)return;
+    drawGraph({canvas:c,fns,pts,ineqs,xMin,xMax,yMin,yMax,showGrid,gridStep,showZero,showNumbers,showAxes,radianMode,logX,logY,logBase,tickStep,labelFontSize,sc:1,triVerts,triXfrm,showTriCoords,triActive});
+  },[fnKey,ptKey,iqKey,triKey,xMin,xMax,yMin,yMax,showGrid,gridStep,showZero,showNumbers,showAxes,radianMode,logX,logY,logBase,tickStep,labelFontSize]);
+
+  function canvasToWorld(cx,cy){
+    const c=canvasRef.current;const rect=c.getBoundingClientRect();
+    const px=(cx-rect.left)*(c.width/rect.width),py=(cy-rect.top)*(c.height/rect.height);
+    const PAD_L=82,PAD_T=52,plotW=c.width-PAD_L-52,plotH=c.height-PAD_T-68;
+    return{x:Math.round((xMin+((px-PAD_L)/plotW)*(xMax-xMin))*10)/10,y:Math.round((yMin+((plotH-(py-PAD_T))/plotH)*(yMax-yMin))*10)/10};
+  }
+  function worldToCanvas(wx,wy){
+    const c=canvasRef.current;if(!c)return[0,0];const rect=c.getBoundingClientRect();
+    const PAD_L=82,PAD_T=52,plotW=c.width-PAD_L-52,plotH=c.height-PAD_T-68;
+    return[(PAD_L+((wx-xMin)/(xMax-xMin))*plotW)*(rect.width/c.width)+rect.left,(PAD_T+plotH-((wy-yMin)/(yMax-yMin))*plotH)*(rect.height/c.height)+rect.top];
+  }
+  function handleMouseDown(e){if(!triActive)return;for(let i=0;i<triVerts.length;i++){const[vx,vy]=worldToCanvas(triVerts[i].x,triVerts[i].y);if(Math.hypot(e.clientX-vx,e.clientY-vy)<18){setDraggingVert(i);return;}}}
+  function handleMouseMove(e){
+    if(draggingVert!==null){
+      const{x,y}=canvasToWorld(e.clientX,e.clientY);
+      setTriVerts(prev=>{const nv=[...prev];nv[draggingVert]={x,y};return nv;});
+      setTriVertInputs(prev=>{const ni=[...prev];ni[draggingVert]={x:String(x),y:String(y)};return ni;});
+      return;
+    }
+    const c=canvasRef.current;if(!c)return;
+    const rect=c.getBoundingClientRect();
+    const cx=(e.clientX-rect.left)*(c.width/rect.width);
+    const PAD_L=82,PAD_T=52,plotW=c.width-PAD_L-52,plotH=c.height-PAD_T-68;
+    if(cx<PAD_L||cx>PAD_L+plotW){setHover(null);return;}
+    const mx=Math.round((xMin+((cx-PAD_L)/plotW)*(xMax-xMin))*100)/100;
+    for(const fn of fns){
+      if(!fn.visible||!fn.expr.trim())continue;
+      const my=fn.pieces?evalPiecewise(fn.pieces,mx,logBase):evalSafe(fn.expr,mx,logBase);
+      if(!isFinite(my))continue;
+      setHover({mx,my:+my.toFixed(4),dot_cx:PAD_L+((mx-xMin)/(xMax-xMin))*plotW,dot_cy:PAD_T+plotH-((my-yMin)/(yMax-yMin))*plotH,color:fn.color});return;
+    }
+    setHover(null);
+  }
+  function handleMouseUp(){setDraggingVert(null);}
+  function updateVertInput(i,axis,val){
+    setTriVertInputs(prev=>{const ni=[...prev];ni[i]={...ni[i],[axis]:val};return ni;});
+    const n=parseFloat(val);if(isFinite(n))setTriVerts(prev=>{const nv=[...prev];nv[i]={...nv[i],[axis]:n};return nv;});
+  }
+  function resetTriangle(){setTriVerts(DEFAULT_VERTS.map(v=>({...v})));setTriVertInputs(DEFAULT_VERTS.map(v=>({x:String(v.x),y:String(v.y)})));setXformType("none");}
+
+  const updateFn=(id,patch)=>setFns(prev=>prev.map(f=>f.id===id?{...f,...patch}:f));
+  const commitFn=(id)=>setFns(prev=>prev.map(f=>{
+    if(f.id!==id)return f;const raw=f.input.trim();
+    if(!raw)return{...f,expr:"",pieces:null,vertical:false,error:false};
+    const vMatch=raw.match(/^x\s*=\s*(-?[\d.]+(?:e[+-]?\d+)?)$/i);
+    if(vMatch){const val=parseFloat(vMatch[1]);return isFinite(val)?{...f,expr:raw,vertical:true,vertVal:val,pieces:null,error:false}:{...f,error:true};}
+    if(isPiecewise(raw)){const pieces=parsePiecewise(raw);return pieces?{...f,expr:raw,pieces,vertical:false,error:false}:{...f,error:true};}
+    const t=evalSafe(raw,1,logBase);const error=!isFinite(t)&&raw!=="";
+    return{...f,expr:error?f.expr:raw,pieces:null,vertical:false,vertVal:undefined,error};
+  }));
+  const deleteFn=(id)=>setFns(prev=>prev.filter(f=>f.id!==id));
+  const addFn=()=>{if(fns.length>=7)return;const usedColors=fns.map(f=>f.color);const col=PALETTE.find(c=>!usedColors.includes(c))||PALETTE[fns.length%7];setFns(prev=>[...prev,{id:nextId++,expr:"",input:"",color:col,visible:true,error:false,pieces:null,domainMin:"",domainMax:""}]);};
+  const updatePt=(id,patch)=>setPts(prev=>prev.map(p=>{if(p.id!==id)return p;const m={...p,...patch};if("raw"in patch){m.parsedPoints=parsePoints(m.raw);m.error=m.raw.trim()!==""&&m.parsedPoints.length===0;}return m;}));
+  const deletePt=(id)=>setPts(prev=>prev.filter(p=>p.id!==id));
+  const addPt=()=>{if(pts.length>=6)return;const col=PALETTE.find(c=>![...fns,...pts].map(x=>x.color).includes(c))||PALETTE[0];setPts(prev=>[...prev,mkPt(PALETTE.indexOf(col))]);};
+  const commitIneq=(id)=>setIneqs(prev=>prev.map(q=>{
+    if(q.id!==id)return q;const raw=q.input.trim();
+    if(!raw)return{...q,parsed:null,error:false,errorMsg:""};
+    const parsed=parseInequality(raw);
+    if(!parsed)return{...q,parsed:null,error:true,errorMsg:"Invalid syntax"};
+    const testY=evalSafe(parsed.rhs,1,logBase);
+    if(parsed.type==="y"&&!isFinite(testY)&&parsed.rhs.trim()!=="")return{...q,parsed:null,error:true,errorMsg:"Cannot evaluate"};
+    return{...q,parsed,error:false,errorMsg:""};
+  }));
+  const updateIneq=(id,patch)=>setIneqs(prev=>prev.map(q=>q.id===id?{...q,...patch}:q));
+  const deleteIneq=(id)=>setIneqs(prev=>prev.filter(q=>q.id!==id));
+  const addIneq=()=>{if(ineqs.length>=6)return;const col=PALETTE.find(c=>![...fns,...ineqs].map(x=>x.color).includes(c))||PALETTE[0];setIneqs(prev=>[...prev,mkIneq(PALETTE.indexOf(col))]);};
+  const addIneqPreset=(expr)=>{
+    const empty=ineqs.find(q=>!q.input.trim());
+    if(empty){updateIneq(empty.id,{input:expr});setTimeout(()=>commitIneq(empty.id),0);}
+    else if(ineqs.length<6){const col=PALETTE.find(c=>![...fns,...ineqs].map(x=>x.color).includes(c))||PALETTE[0];const nq={id:nextId++,input:expr,color:col,opacity:0.28,visible:true,parsed:parseInequality(expr),error:false,errorMsg:""};setIneqs(prev=>[...prev,nq]);}
+  };
+  const handleLogX=useCallback(()=>{setLogX(v=>{if(!v){if(xMin<=0)setXMin(0.1);if(xMax<=0)setXMax(100);}return!v;});},[xMin,xMax]);
+  const handleLogY=useCallback(()=>{setLogY(v=>{if(!v){if(yMin<=0)setYMin(0.1);if(yMax<=0)setYMax(100);}return!v;});},[yMin,yMax]);
+  const handleReset=useCallback(()=>{setXMin(-7);setXMax(7);setYMin(-4);setYMax(4);setLogX(false);setLogY(false);setRadianMode(false);setShowGrid(true);setShowZero(false);setShowNumbers(true);setShowAxes(true);setFns([mkFn("",0)]);setPts([]);setIneqs([]);setTickStep("1");setLabelFontSize("auto");resetTriangle();setTriActive(false);},[]);
+  function addPreset(expr){const empty=fns.find(f=>!f.expr.trim());if(empty)updateFn(empty.id,{expr,input:expr,error:false,pieces:null});else if(fns.length<7){const col=PALETTE.find(c=>!fns.map(f=>f.color).includes(c))||PALETTE[0];setFns(prev=>[...prev,{id:nextId++,expr,input:expr,color:col,visible:true,error:false,pieces:null,domainMin:"",domainMax:""}]);}}
+  const download=useCallback(()=>{
+    const off=document.createElement("canvas");off.width=off.height=1400;
+    drawGraph({canvas:off,fns,pts,ineqs,xMin,xMax,yMin,yMax,showGrid,gridStep:"1",showZero,showNumbers,showAxes,radianMode,logX,logY,logBase,tickStep,labelFontSize,sc:2,triVerts,triXfrm,showTriCoords,triActive});
+    const a=document.createElement("a");a.href=off.toDataURL("image/png");a.download="graph.png";document.body.appendChild(a);a.click();document.body.removeChild(a);
+  },[fnKey,ptKey,iqKey,triKey,xMin,xMax,yMin,yMax,showGrid,showZero,showNumbers,showAxes,radianMode,logX,logY,logBase,tickStep,labelFontSize,triActive]);
+
+  const s=(style)=>style; // passthrough
+  const Num=({label,val,set})=>React.createElement("label",{style:s({display:"flex",flexDirection:"column",alignItems:"center",gap:3})},
+    React.createElement("span",{style:s({color:"#64748b",fontSize:11,fontFamily:"monospace"})},label),
+    React.createElement("input",{type:"number",value:val,step:"any",onChange:e=>set(Number(e.target.value)),style:s({width:54,background:"#0d1625",border:"1px solid #2a3a52",borderRadius:6,color:"#cbd5e1",fontFamily:"monospace",fontSize:13,padding:"5px 4px",textAlign:"center",outline:"none"})})
+  );
+  const Sep=()=>React.createElement("div",{style:{width:1,background:"#14233a",alignSelf:"stretch"}});
+  const PInput=({label,k,w=52,color="#a78bfa"})=>React.createElement("label",{style:{display:"flex",flexDirection:"column",alignItems:"center",gap:2}},
+    React.createElement("span",{style:{color:"#64748b",fontSize:10,fontFamily:"monospace"}},label),
+    React.createElement("input",{type:"number",value:xformParams[k],step:"any",onChange:e=>setXformParams(p=>({...p,[k]:e.target.value})),style:{width:w,background:"#060912",border:`1px solid ${color}44`,borderRadius:6,color,fontFamily:"monospace",fontSize:13,padding:"4px",textAlign:"center",outline:"none"}})
+  );
+
+  const tabColor=t=>t==="triangle"?"#f472b6":t==="inequalities"?"#34d399":"#93c5fd";
+  const tabBorder=t=>t==="triangle"?"#ec4899":t==="inequalities"?"#10b981":"#3b82f6";
+
+  // Helper to create elements with style objects
+  const el=(type,props,...children)=>React.createElement(type,props,...children);
+
+  return el("div",{style:{minHeight:"100vh",background:"linear-gradient(150deg,#06091a 0%,#0b172b 50%,#06091a 100%)",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"flex-start",padding:"20px 12px",fontFamily:"Georgia,serif"}},
+    el("h1",{style:{color:"#e8edf5",fontSize:22,fontWeight:700,margin:"0 0 2px",letterSpacing:"0.02em"}},"Textbook Graph Maker"),
+    el("p",{style:{color:"#3d5068",fontSize:12,margin:"0 0 12px",fontFamily:"monospace"}},"Functions · Inequalities · Piecewise · Points · Triangle Maker"),
+
+    // Tabs
+    el("div",{style:{display:"flex",gap:0,marginBottom:10,background:"#080e1c",borderRadius:10,border:"1px solid #14233a",overflow:"hidden",width:"min(700px,100%)"}},
+      ...[["functions","ƒ(x)"],["inequalities","≥ Inequalities"],["points","• Points"],["triangle","△ Triangle"]].map(([tab,tabLabel])=>
+        el("button",{key:tab,onClick:()=>setActiveTab(tab),style:{flex:1,padding:"9px 0",border:"none",cursor:"pointer",fontFamily:"monospace",fontSize:11,fontWeight:activeTab===tab?700:400,background:activeTab===tab?"#0d1a2e":"transparent",color:activeTab===tab?tabColor(tab):"#3d5068",borderBottom:activeTab===tab?`2px solid ${tabBorder(tab)}`:"2px solid transparent"}},
+          tabLabel,
+          tab==="inequalities"&&ineqs.filter(q=>q.parsed).length>0?el("span",{style:{marginLeft:4,background:"#10b98133",borderRadius:10,padding:"1px 5px",fontSize:10}},ineqs.filter(q=>q.parsed).length):null
+        )
+      )
+    ),
+
+    // Functions Tab
+    activeTab==="functions"&&el("div",{style:{width:"min(700px,100%)",display:"flex",flexDirection:"column",gap:7,marginBottom:10}},
+      ...fns.map((fn,idx)=>el("div",{key:fn.id,style:{display:"flex",alignItems:"center",gap:7}},
+        el("button",{onClick:()=>updateFn(fn.id,{visible:!fn.visible}),style:{flexShrink:0,width:28,height:28,borderRadius:"50%",background:fn.visible?fn.color:"#1e293b",border:`2.5px solid ${fn.color}`,cursor:"pointer",opacity:fn.visible?1:0.45}}),
+        el("div",{style:{display:"flex",gap:3,flexShrink:0}},
+          ...PALETTE.map(hex=>el("button",{key:hex,onClick:()=>updateFn(fn.id,{color:hex}),style:{width:14,height:14,borderRadius:"50%",background:hex,border:fn.color===hex?"2px solid #a0aec0":"1.5px solid #334155",cursor:"pointer",padding:0}}))
+        ),
+        el("div",{style:{flex:1,display:"flex",alignItems:"flex-start",background:"#0d1625",border:`1.5px solid ${fn.error?"#f87171":fn.pieces?"#a78bfa44":"#1e3050"}`,borderRadius:9,padding:"0 12px",gap:7}},
+          el("span",{style:{color:fn.pieces?"#a78bfa":fn.color,fontFamily:"monospace",fontSize:13,whiteSpace:"nowrap",fontStyle:"italic",opacity:0.85,paddingTop:9}},fn.vertical?"x =":fn.pieces?`f(x) =`:`f${idx+1}(x) =`),
+          el("textarea",{value:fn.input,onChange:e=>updateFn(fn.id,{input:e.target.value,error:false}),onKeyDown:e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();commitFn(fn.id);}},placeholder:"e.g. x^2  or  x=2\nPiecewise: { x^2, x<0 ; sqrt(x), x>=0 }",rows:fn.input.includes("\n")||fn.input.includes("{")?Math.min(5,fn.input.split("\n").length+1):1,style:{flex:1,background:"transparent",border:"none",outline:"none",color:"#e8edf5",fontFamily:"monospace",fontSize:13,padding:"9px 0",resize:"none",lineHeight:1.5}}),
+          fn.error&&el("span",{style:{color:"#f87171",fontSize:11,whiteSpace:"nowrap",paddingTop:9}},"⚠ error"),
+          fn.pieces&&el("span",{style:{color:"#a78bfa",fontSize:10,whiteSpace:"nowrap",paddingTop:10}},`≡ ${fn.pieces.length} pieces`)
+        ),
+        el("button",{onClick:()=>commitFn(fn.id),style:{flexShrink:0,background:`linear-gradient(135deg,${fn.color},${fn.color}99)`,border:"none",borderRadius:8,color:"#fff",fontWeight:700,fontSize:12,padding:"0 13px",height:36,cursor:"pointer"}},"Plot"),
+        fns.length>1&&el("button",{onClick:()=>deleteFn(fn.id),style:{flexShrink:0,background:"#0d1625",border:"1px solid #334155",borderRadius:8,color:"#475569",fontSize:16,width:32,height:36,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}},"×")
+      )),
+      el("div",{style:{display:"flex",gap:8,marginTop:2}},
+        fns.length<7&&el("button",{onClick:addFn,style:{background:"#0d1625",border:"1.5px dashed #2a3a52",borderRadius:9,color:"#3d5068",fontSize:13,fontFamily:"monospace",padding:"7px 18px",cursor:"pointer",flex:1,display:"flex",alignItems:"center",justifyContent:"center",gap:6}},el("span",{style:{fontSize:18,lineHeight:1}},"+")," Add function ",el("span",{style:{fontSize:11,color:"#1e3050"}},`${fns.length}/7`)),
+        el("button",{onClick:download,style:{background:"#0d1625",border:"2px solid #1a6fdb",borderRadius:9,color:"#60a5fa",fontWeight:700,fontSize:13,padding:"7px 18px",cursor:"pointer",whiteSpace:"nowrap"}},"⬇ PNG")
+      ),
+      el("div",{style:{display:"flex",gap:5,flexWrap:"wrap",alignItems:"center"}},
+        el("span",{style:{color:"#3d5068",fontSize:11,fontFamily:"monospace"}},"Presets →"),
+        ...[{label:"x²",expr:"x^2"},{label:"sin(x)",expr:"sin(x)"},{label:"cos(x)",expr:"cos(x)"},{label:"|x|",expr:"abs(x)"},{label:"√x",expr:"sqrt(x)"},{label:"1/x",expr:"1/x"}].map(p=>
+          el("button",{key:p.expr,onClick:()=>addPreset(p.expr),style:{background:"#0d1625",border:"1px solid #1e3050",borderRadius:20,color:"#3d5068",fontSize:11,padding:"4px 11px",cursor:"pointer",fontFamily:"monospace"}},p.label)
+        )
+      ),
+      el("div",{style:{display:"flex",gap:5,flexWrap:"wrap",alignItems:"center"}},
+        el("span",{style:{color:"#3d5068",fontSize:11,fontFamily:"monospace"}},"Piecewise →"),
+        ...[{label:"±|x|",expr:"{ abs(x), x >= 0\n  -abs(x), x < 0 }"},{label:"sign",expr:"{ -1, x < 0\n  0, x = 0\n  1, x > 0 }"},{label:"sin/cos",expr:"{ sin(x), x <= 0\n  cos(x), x > 0 }"}].map(p=>
+          el("button",{key:p.label,onClick:()=>addPreset(p.expr),style:{background:"#0d1625",border:"1px solid #7c3aed44",borderRadius:20,color:"#a78bfa",fontSize:11,padding:"4px 11px",cursor:"pointer",fontFamily:"monospace"}},p.label)
+        )
+      )
+    ),
+
+    // Inequalities Tab
+    activeTab==="inequalities"&&el("div",{style:{width:"min(700px,100%)",display:"flex",flexDirection:"column",gap:10,marginBottom:10}},
+      ineqs.length===0&&el("div",{style:{textAlign:"center",color:"#3d5068",fontFamily:"monospace",fontSize:12,padding:"18px",border:"1.5px dashed #1e3050",borderRadius:10}},"No inequalities yet — add one below."),
+      ...ineqs.map(q=>el("div",{key:q.id,style:{background:"#080e1c",border:`1px solid ${q.color}33`,borderRadius:10,padding:"10px 12px",display:"flex",flexDirection:"column",gap:8}},
+        el("div",{style:{display:"flex",alignItems:"center",gap:7,flexWrap:"wrap"}},
+          el("button",{onClick:()=>updateIneq(q.id,{visible:!q.visible}),style:{flexShrink:0,width:26,height:26,borderRadius:"50%",background:q.visible?q.color:"#1e293b",border:`2.5px solid ${q.color}`,cursor:"pointer",opacity:q.visible?1:0.45}}),
+          el("div",{style:{display:"flex",gap:3}},
+            ...PALETTE.map(hex=>el("button",{key:hex,onClick:()=>updateIneq(q.id,{color:hex}),style:{width:14,height:14,borderRadius:"50%",background:hex,border:q.color===hex?"2px solid #a0aec0":"1.5px solid #334155",cursor:"pointer",padding:0}}))
+          ),
+          el("div",{style:{flex:1,display:"flex",alignItems:"center",background:"#060912",border:`1.5px solid ${q.error?"#f87171":q.color+"55"}`,borderRadius:9,padding:"0 12px"}},
+            el("input",{value:q.input,onChange:e=>updateIneq(q.id,{input:e.target.value,error:false,errorMsg:""}),onKeyDown:e=>{if(e.key==="Enter")commitIneq(q.id);},placeholder:"e.g.  y > x^2   or   y <= sin(x)   or   x < 3",style:{flex:1,background:"transparent",border:"none",outline:"none",color:"#e8edf5",fontFamily:"monospace",fontSize:13,padding:"9px 0"}}),
+            q.error&&el("span",{style:{color:"#f87171",fontSize:11,whiteSpace:"nowrap",marginLeft:8}},`⚠ ${q.errorMsg||"error"}`),
+            q.parsed&&!q.error&&el("span",{style:{color:"#10b981",fontSize:11,whiteSpace:"nowrap",marginLeft:8}},"✓")
+          ),
+          el("button",{onClick:()=>commitIneq(q.id),style:{flexShrink:0,background:`linear-gradient(135deg,${q.color},${q.color}99)`,border:"none",borderRadius:8,color:"#fff",fontWeight:700,fontSize:12,padding:"0 13px",height:36,cursor:"pointer"}},"Add"),
+          el("button",{onClick:()=>deleteIneq(q.id),style:{background:"#0d1625",border:"1px solid #334155",borderRadius:8,color:"#475569",fontSize:16,width:32,height:36,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}},"×")
+        ),
+        el("div",{style:{display:"flex",alignItems:"center",gap:10}},
+          el("label",{style:{display:"flex",alignItems:"center",gap:6,color:"#3d5068",fontFamily:"monospace",fontSize:11}},
+            "opacity",
+            el("input",{type:"range",min:0.05,max:0.6,step:0.05,value:q.opacity,onChange:e=>updateIneq(q.id,{opacity:Number(e.target.value)}),style:{width:80,accentColor:q.color}}),
+            el("span",{style:{color:"#64748b",minWidth:28}},`${Math.round(q.opacity*100)}%`)
+          ),
+          q.parsed&&el("span",{style:{color:"#475569",fontFamily:"monospace",fontSize:11}},q.parsed.type==="x"?`vertical: x ${q.parsed.op} ${q.parsed.rhs}`:`y ${q.parsed.op} f(x)`)
+        )
+      )),
+      el("div",{style:{display:"flex",gap:8}},
+        ineqs.length<6&&el("button",{onClick:addIneq,style:{background:"#0d1625",border:"1.5px dashed #2a3a52",borderRadius:9,color:"#3d5068",fontSize:13,fontFamily:"monospace",padding:"7px 18px",cursor:"pointer",flex:1,display:"flex",alignItems:"center",justifyContent:"center",gap:6}},el("span",{style:{fontSize:18,lineHeight:1}},"+")," Add inequality ",el("span",{style:{fontSize:11,color:"#1e3050"}},`${ineqs.length}/6`)),
+        el("button",{onClick:download,style:{background:"#0d1625",border:"2px solid #1a6fdb",borderRadius:9,color:"#60a5fa",fontWeight:700,fontSize:13,padding:"7px 18px",cursor:"pointer",whiteSpace:"nowrap"}},"⬇ PNG")
+      ),
+      el("div",{style:{display:"flex",gap:5,flexWrap:"wrap",alignItems:"center"}},
+        el("span",{style:{color:"#3d5068",fontSize:11,fontFamily:"monospace"}},"Presets →"),
+        ...INEQ_PRESETS.map(p=>el("button",{key:p.label,onClick:()=>addIneqPreset(p.expr),style:{background:"#0d1625",border:"1px solid #10b98133",borderRadius:20,color:"#34d399",fontSize:11,padding:"4px 11px",cursor:"pointer",fontFamily:"monospace"}},p.label))
+      ),
+      el("div",{style:{background:"#080e1c",border:"1px solid #1e3050",borderRadius:8,padding:"10px 12px"}},
+        el("div",{style:{color:"#64748b",fontFamily:"monospace",fontSize:11,lineHeight:1.8}},
+          el("span",{style:{color:"#34d399",fontWeight:700}},"Supported syntax"),el("br"),
+          el("span",{style:{color:"#475569"}},"y > x+2  ·  y <= x^2  ·  y >= sin(x)  ·  x < 3"),el("br"),
+          el("span",{style:{color:"#334155"}},"Solid boundary for ≤ ≥, dashed for < >  ·  Multiple = intersection overlay")
+        )
+      )
+    ),
+
+    // Points Tab
+    activeTab==="points"&&el("div",{style:{width:"min(700px,100%)",display:"flex",flexDirection:"column",gap:10,marginBottom:10}},
+      pts.length===0&&el("div",{style:{textAlign:"center",color:"#3d5068",fontFamily:"monospace",fontSize:12,padding:"18px",border:"1.5px dashed #1e3050",borderRadius:10}},"No point sets yet."),
+      ...pts.map(ps=>el("div",{key:ps.id,style:{background:"#080e1c",border:"1px solid #14233a",borderRadius:10,padding:"10px 12px",display:"flex",flexDirection:"column",gap:8}},
+        el("div",{style:{display:"flex",alignItems:"center",gap:7,flexWrap:"wrap"}},
+          el("button",{onClick:()=>updatePt(ps.id,{visible:!ps.visible}),style:{flexShrink:0,width:26,height:26,borderRadius:"50%",background:ps.visible?ps.color:"#1e293b",border:`2.5px solid ${ps.color}`,cursor:"pointer",opacity:ps.visible?1:0.45}}),
+          el("div",{style:{display:"flex",gap:3}},...PALETTE.map(hex=>el("button",{key:hex,onClick:()=>updatePt(ps.id,{color:hex}),style:{width:14,height:14,borderRadius:"50%",background:hex,border:ps.color===hex?"2px solid #a0aec0":"1.5px solid #334155",cursor:"pointer",padding:0}}))),
+          el("div",{style:{display:"flex",gap:3}},...SHAPES.map(sh=>el("button",{key:sh,onClick:()=>updatePt(ps.id,{shape:sh}),style:{width:24,height:24,borderRadius:5,cursor:"pointer",background:ps.shape===sh?"#0f2444":"#0d1625",border:`1.5px solid ${ps.shape===sh?ps.color:"#1e3050"}`,color:ps.shape===sh?ps.color:"#3d5068",fontSize:13,display:"flex",alignItems:"center",justifyContent:"center"}},SHAPE_ICONS[sh]))),
+          el("button",{onClick:()=>updatePt(ps.id,{showLabels:!ps.showLabels}),style:{padding:"3px 9px",borderRadius:7,cursor:"pointer",fontFamily:"monospace",fontSize:11,background:ps.showLabels?"#0f2444":"#0d1625",border:`1.5px solid ${ps.showLabels?ps.color:"#1e3050"}`,color:ps.showLabels?ps.color:"#3d5068"}},ps.showLabels?"(x,y) ON":"(x,y) OFF"),
+          el("div",{style:{flex:1}}),
+          el("button",{onClick:()=>deletePt(ps.id),style:{background:"#0d1625",border:"1px solid #334155",borderRadius:8,color:"#475569",fontSize:14,width:28,height:28,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}},"×")
+        ),
+        el("textarea",{value:ps.raw,onChange:e=>updatePt(ps.id,{raw:e.target.value}),placeholder:"1, 2\n3, 4",rows:3,style:{width:"100%",boxSizing:"border-box",background:"#060912",border:`1.5px solid ${ps.error?"#f87171":"#1e3050"}`,borderRadius:8,color:"#e8edf5",fontFamily:"monospace",fontSize:13,padding:"8px 10px",outline:"none",resize:"vertical"}})
+      )),
+      el("div",{style:{display:"flex",gap:8}},
+        pts.length<6&&el("button",{onClick:addPt,style:{background:"#0d1625",border:"1.5px dashed #2a3a52",borderRadius:9,color:"#3d5068",fontSize:13,fontFamily:"monospace",padding:"7px 18px",cursor:"pointer",flex:1,display:"flex",alignItems:"center",justifyContent:"center",gap:6}},el("span",{style:{fontSize:18,lineHeight:1}},"+")," Add point set"),
+        el("button",{onClick:download,style:{background:"#0d1625",border:"2px solid #1a6fdb",borderRadius:9,color:"#60a5fa",fontWeight:700,fontSize:13,padding:"7px 18px",cursor:"pointer",whiteSpace:"nowrap"}},"⬇ PNG")
+      )
+    ),
+
+    // Triangle Tab
+    activeTab==="triangle"&&el("div",{style:{width:"min(700px,100%)",display:"flex",flexDirection:"column",gap:10,marginBottom:10}},
+      el("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",background:"#080e1c",border:"1px solid #14233a",borderRadius:10,padding:"10px 14px"}},
+        el("span",{style:{color:"#cbd5e1",fontFamily:"monospace",fontSize:13,fontWeight:700}},"△ Triangle Maker"),
+        el("div",{style:{display:"flex",gap:8,alignItems:"center"}},
+          React.createElement(Pill,{on:showTriCoords,onClick:()=>setShowTriCoords(v=>!v),activeColor:"#a78bfa"},"Show coords"),
+          el("button",{onClick:resetTriangle,style:{background:"#0d1625",border:"1.5px solid #334155",borderRadius:8,color:"#64748b",fontFamily:"monospace",fontSize:12,padding:"5px 12px",cursor:"pointer"}},"↺ Reset"),
+          el("button",{onClick:()=>setTriActive(v=>!v),style:{background:triActive?"#7c3aed22":"#0d1625",border:`2px solid ${triActive?"#7c3aed":"#334155"}`,borderRadius:8,color:triActive?"#a78bfa":"#64748b",fontFamily:"monospace",fontSize:12,fontWeight:700,padding:"5px 14px",cursor:"pointer"}},triActive?"ON ✓":"OFF")
+        )
+      ),
+      triActive&&el(React.Fragment,null,
+        el("div",{style:{background:"#080e1c",border:"1px solid #14233a",borderRadius:10,padding:"12px 14px"}},
+          el("div",{style:{color:"#64748b",fontFamily:"monospace",fontSize:11,marginBottom:8}},"VERTICES ",el("span",{style:{color:"#3d5068",fontSize:10}},"(drag on graph or type)")),
+          el("div",{style:{display:"flex",gap:12,flexWrap:"wrap"}},
+            ...triVerts.map((v,i)=>el("div",{key:i,style:{display:"flex",alignItems:"center",gap:6,background:"#060912",borderRadius:8,padding:"7px 10px",border:`1.5px solid ${i===0?TRI_ORIG_COLOR+"55":"#1e3050"}`}},
+              el("span",{style:{color:TRI_ORIG_COLOR,fontFamily:"monospace",fontWeight:700,fontSize:14,minWidth:16}},VERT_LABELS[i]),
+              el("span",{style:{color:"#3d5068",fontSize:12}},"("),
+              el("input",{type:"number",value:triVertInputs[i].x,step:"0.5",onChange:e=>updateVertInput(i,"x",e.target.value),style:{width:48,background:"transparent",border:"none",outline:"none",color:"#e8edf5",fontFamily:"monospace",fontSize:13,textAlign:"center"}}),
+              el("span",{style:{color:"#3d5068",fontSize:12}},","),
+              el("input",{type:"number",value:triVertInputs[i].y,step:"0.5",onChange:e=>updateVertInput(i,"y",e.target.value),style:{width:48,background:"transparent",border:"none",outline:"none",color:"#e8edf5",fontFamily:"monospace",fontSize:13,textAlign:"center"}}),
+              el("span",{style:{color:"#3d5068",fontSize:12}},")")
+            ))
+          )
+        ),
+        el("div",{style:{background:"#080e1c",border:"1px solid #14233a",borderRadius:10,padding:"12px 14px"}},
+          el("div",{style:{color:"#64748b",fontFamily:"monospace",fontSize:11,marginBottom:8}},"TRANSFORMATION"),
+          el("div",{style:{display:"flex",gap:6,flexWrap:"wrap",marginBottom:10}},
+            ...XFORM_OPTIONS.map(opt=>el("button",{key:opt.val,onClick:()=>setXformType(opt.val),style:{padding:"5px 11px",borderRadius:8,cursor:"pointer",fontFamily:"monospace",fontSize:11,background:xformType===opt.val?"#7c3aed22":"#0d1625",border:`1.5px solid ${xformType===opt.val?"#7c3aed":"#1e3050"}`,color:xformType===opt.val?"#a78bfa":"#3d5068"}},opt.label))
+          ),
+          xformType==="translate"&&el("div",{style:{display:"flex",gap:10,flexWrap:"wrap"}},React.createElement(PInput,{label:"a (Δx)",k:"tx"}),React.createElement(PInput,{label:"b (Δy)",k:"ty"})),
+          xformType==="reflect_vline"&&React.createElement(PInput,{label:"c (x=c)",k:"hval",color:"#f472b6"}),
+          xformType==="reflect_hline"&&React.createElement(PInput,{label:"c (y=c)",k:"vval",color:"#f472b6"}),
+          xformType==="rotate"&&el("div",{style:{display:"flex",gap:10,flexWrap:"wrap"}},
+            React.createElement(PInput,{label:"Center x",k:"cx",color:"#34d399"}),
+            React.createElement(PInput,{label:"Center y",k:"cy",color:"#34d399"}),
+            el("div",{style:{display:"flex",flexDirection:"column",gap:4}},
+              el("span",{style:{color:"#64748b",fontSize:10,fontFamily:"monospace"}},"Angle"),
+              el("div",{style:{display:"flex",gap:4,flexWrap:"wrap"}},
+                ...ANGLES.map(a=>el("button",{key:a.val,onClick:()=>setXformParams(p=>({...p,angle:a.val})),style:{padding:"4px 9px",borderRadius:7,cursor:"pointer",fontFamily:"monospace",fontSize:11,background:xformParams.angle===a.val?"#34d39922":"#0d1625",border:`1.5px solid ${xformParams.angle===a.val?"#34d399":"#1e3050"}`,color:xformParams.angle===a.val?"#6ee7b7":"#3d5068"}},a.label)),
+                React.createElement(PInput,{label:"Custom°",k:"angle",w:60,color:"#34d399"})
+              )
+            )
+          ),
+          ["reflect_x","reflect_y","reflect_yx","reflect_ynx"].includes(xformType)&&el("div",{style:{color:"#3d5068",fontFamily:"monospace",fontSize:12,padding:"4px 0"}},
+            xformType==="reflect_x"?"(x,y)→(x,−y)":xformType==="reflect_y"?"(x,y)→(−x,y)":xformType==="reflect_yx"?"(x,y)→(y,x)":"(x,y)→(−y,−x)"
+          )
+        ),
+        triXfrm&&el("div",{style:{background:"#080e1c",border:"1px solid #14233a",borderRadius:10,padding:"12px 14px"}},
+          el("div",{style:{color:"#64748b",fontFamily:"monospace",fontSize:11,marginBottom:8}},"COORDINATES"),
+          el("table",{style:{width:"100%",borderCollapse:"collapse",fontFamily:"monospace",fontSize:13}},
+            el("thead",null,el("tr",null,...["Vertex","Original","Transformed"].map(h=>el("th",{key:h,style:{textAlign:"left",color:"#3d5068",fontWeight:400,fontSize:11,paddingBottom:6,borderBottom:"1px solid #14233a"}},h)))),
+            el("tbody",null,...VERT_LABELS.map((lbl,i)=>el("tr",{key:lbl},
+              el("td",{style:{color:"#94a3b8",padding:"5px 0"}},lbl),
+              el("td",{style:{color:TRI_ORIG_COLOR,padding:"5px 12px 5px 0"}},`(${fmt(triVerts[i].x)}, ${fmt(triVerts[i].y)})`),
+              el("td",{style:{color:TRI_XFRM_COLOR}},`(${fmt(triXfrm[i].x)}, ${fmt(triXfrm[i].y)})`)
+            )))
+          )
+        )
+      )
+    ),
+
+    // Controls Bar
+    el("div",{style:{display:"flex",gap:10,marginBottom:12,flexWrap:"wrap",alignItems:"center",justifyContent:"center",background:"#080e1c",borderRadius:12,padding:"12px 16px",border:"1px solid #14233a",width:"min(700px,100%)"}},
+      el("div",{style:{display:"flex",alignItems:"flex-end",gap:5}},
+        el("span",{style:{color:"#3d5068",fontStyle:"italic",fontSize:13,marginBottom:6}},"x:"),
+        React.createElement(Num,{label:"min",val:xMin,set:setXMin}),
+        el("span",{style:{color:"#1e3050",fontSize:16,marginBottom:4}},"→"),
+        React.createElement(Num,{label:"max",val:xMax,set:setXMax})
+      ),
+      React.createElement(Sep),
+      el("div",{style:{display:"flex",alignItems:"flex-end",gap:5}},
+        el("span",{style:{color:"#3d5068",fontStyle:"italic",fontSize:13,marginBottom:6}},"y:"),
+        React.createElement(Num,{label:"min",val:yMin,set:setYMin}),
+        el("span",{style:{color:"#1e3050",fontSize:16,marginBottom:4}},"→"),
+        React.createElement(Num,{label:"max",val:yMax,set:setYMax})
+      ),
+      React.createElement(Sep),
+      el("label",{style:{display:"flex",flexDirection:"column",alignItems:"center",gap:3}},
+        el("span",{style:{color:"#64748b",fontSize:11,fontFamily:"monospace"}},"tick step"),
+        el("input",{type:"number",value:tickStep,min:0.01,step:0.01,onChange:e=>setTickStep(e.target.value),style:{width:54,background:"#0d1625",border:"1px solid #2a3a52",borderRadius:6,color:"#a78bfa",fontFamily:"monospace",fontSize:13,padding:"5px 4px",textAlign:"center",outline:"none"}})
+      ),
+      el("label",{style:{display:"flex",flexDirection:"column",alignItems:"center",gap:3}},
+        el("span",{style:{color:"#64748b",fontSize:11,fontFamily:"monospace"}},"label px"),
+        el("input",{type:"number",value:labelFontSize==="auto"?"":labelFontSize,min:8,max:48,step:1,placeholder:"auto",onChange:e=>setLabelFontSize(e.target.value===""?"auto":e.target.value),style:{width:54,background:"#0d1625",border:"1px solid #2a3a52",borderRadius:6,color:"#f472b6",fontFamily:"monospace",fontSize:13,padding:"5px 4px",textAlign:"center",outline:"none"}})
+      ),
+      React.createElement(Sep),
+      el("div",{style:{display:"flex",flexDirection:"column",gap:4}},
+        el("span",{style:{color:"#3d5068",fontSize:9,fontFamily:"monospace",textAlign:"center",letterSpacing:"0.08em"}},"GRID"),
+        React.createElement(Pill,{on:showGrid,onClick:()=>setShowGrid(g=>!g),activeColor:"#f59e0b"},showGrid?"Grid ON":"Grid OFF")
+      ),
+      React.createElement(Sep),
+      el("div",{style:{display:"flex",flexDirection:"column",gap:4}},
+        el("span",{style:{color:"#3d5068",fontSize:9,fontFamily:"monospace",textAlign:"center",letterSpacing:"0.08em"}},"DISPLAY"),
+        el("div",{style:{display:"flex",gap:5}},
+          React.createElement(Pill,{on:showAxes,onClick:()=>setShowAxes(a=>!a),activeColor:"#94a3b8"},"Axes"),
+          React.createElement(Pill,{on:showNumbers,onClick:()=>setShowNumbers(n=>!n),activeColor:"#7dd3fc"},"Nums"),
+          React.createElement(Pill,{on:showZero,onClick:()=>setShowZero(z=>!z),activeColor:"#e879f9"},"0")
+        )
+      ),
+      React.createElement(Sep),
+      el("div",{style:{display:"flex",flexDirection:"column",gap:4}},
+        el("span",{style:{color:"#3d5068",fontSize:9,fontFamily:"monospace",textAlign:"center",letterSpacing:"0.08em"}},"SCALE"),
+        el("div",{style:{display:"flex",gap:5}},
+          React.createElement(Pill,{on:!logX,onClick:()=>setLogX(false),activeColor:"#60a5fa"},"Lin X"),
+          React.createElement(Pill,{on:logX,onClick:handleLogX,activeColor:"#fb923c"},"Log X"),
+          React.createElement(Pill,{on:logY,onClick:handleLogY,activeColor:"#fb923c"},"Log Y")
+        )
+      ),
+      React.createElement(Sep),
+      el("div",{style:{display:"flex",flexDirection:"column",gap:4}},
+        el("span",{style:{color:"#3d5068",fontSize:9,fontFamily:"monospace",textAlign:"center",letterSpacing:"0.08em"}},"RESET"),
+        el("button",{onClick:handleReset,style:{background:"#0d1625",border:"1.5px solid #334155",borderRadius:8,padding:"6px 12px",cursor:"pointer",color:"#64748b",fontSize:11,fontFamily:"monospace"},onMouseEnter:e=>{e.currentTarget.style.borderColor="#f87171";e.currentTarget.style.color="#f87171";},onMouseLeave:e=>{e.currentTarget.style.borderColor="#334155";e.currentTarget.style.color="#64748b";}},"↺ Default")
+      )
+    ),
+
+    // Canvas
+    el("div",{style:{position:"relative",boxShadow:"0 20px 70px #000b,0 0 0 1px #14233a",borderRadius:6}},
+      el("canvas",{ref:canvasRef,width:700,height:700,style:{display:"block",width:"min(620px,95vw)",height:"min(620px,95vw)",cursor:"crosshair",borderRadius:6,userSelect:"none"},onMouseDown:handleMouseDown,onMouseMove:handleMouseMove,onMouseUp:handleMouseUp,onMouseLeave:()=>{setDraggingVert(null);setHover(null);}}),
+      hover&&draggingVert===null&&(()=>{
+        const dW=620,dH=620,scX=dW/700,scY=dH/700;
+        const lx=hover.dot_cx*scX,ly=hover.dot_cy*scY;
+        const left=82*scX,right=(700-52)*scX,top=52*scY,bot=(700-68)*scY;
+        const dotOk=hover.dot_cy>=52&&hover.dot_cy<=(700-68);
+        return el(React.Fragment,null,
+          el("svg",{style:{position:"absolute",top:0,left:0,width:"100%",height:"100%",pointerEvents:"none"},viewBox:`0 0 ${dW} ${dH}`},
+            el("line",{x1:lx,y1:top,x2:lx,y2:bot,stroke:hover.color,strokeWidth:1,strokeDasharray:"4,3",opacity:0.5}),
+            el("line",{x1:left,y1:ly,x2:right,y2:ly,stroke:hover.color,strokeWidth:1,strokeDasharray:"4,3",opacity:0.5}),
+            dotOk&&el("circle",{cx:lx,cy:ly,r:5.5,fill:hover.color,stroke:"#fff",strokeWidth:2})
+          ),
+          el("div",{style:{position:"absolute",left:Math.min(lx+12,490),top:Math.max(Math.min(ly,bot*0.97)-36,4),background:"#06091aee",border:`1px solid ${hover.color}`,borderRadius:7,padding:"3px 10px",color:"#cbd5e1",fontFamily:"monospace",fontSize:13,pointerEvents:"none",whiteSpace:"nowrap"}},`(${hover.mx.toFixed(2)}, ${hover.my})`)
+        );
+      })(),
+      triActive&&el("div",{style:{position:"absolute",bottom:6,right:10,color:"#3d5068",fontFamily:"monospace",fontSize:10,pointerEvents:"none"}},"drag A B C")
+    ),
+
+    // Legend
+    el("div",{style:{display:"flex",gap:12,marginTop:10,flexWrap:"wrap",justifyContent:"center"}},
+      ...fns.filter(f=>f.expr.trim()).map(fn=>el("span",{key:fn.id,style:{display:"flex",alignItems:"center",gap:5,fontFamily:"monospace",fontSize:12,color:fn.visible?fn.color:"#334155",opacity:fn.visible?1:0.5}},
+        el("span",{style:{display:"inline-block",width:20,height:3,background:fn.color,borderRadius:2}}),
+        fn.pieces?`piecewise (${fn.pieces.length})`:fn.expr.length>20?fn.expr.slice(0,18)+"…":fn.expr
+      )),
+      ...ineqs.filter(q=>q.parsed).map(q=>el("span",{key:q.id,style:{display:"flex",alignItems:"center",gap:5,fontFamily:"monospace",fontSize:12,color:q.visible?q.color:"#334155",opacity:q.visible?1:0.5}},
+        el("span",{style:{display:"inline-block",width:14,height:14,borderRadius:2,background:q.color,opacity:q.opacity+0.15}}),
+        q.input.length>18?q.input.slice(0,16)+"…":q.input
+      )),
+      triActive&&el("span",{style:{display:"flex",alignItems:"center",gap:5,fontFamily:"monospace",fontSize:12,color:TRI_ORIG_COLOR}},el("span",{style:{display:"inline-block",width:14,height:14,borderRadius:2,border:`2px solid ${TRI_ORIG_COLOR}`,background:TRI_ORIG_COLOR+"22"}})," △ ABC"),
+      triActive&&triXfrm&&el("span",{style:{display:"flex",alignItems:"center",gap:5,fontFamily:"monospace",fontSize:12,color:TRI_XFRM_COLOR}},el("span",{style:{display:"inline-block",width:14,height:14,borderRadius:2,border:`2px solid ${TRI_XFRM_COLOR}`,background:TRI_XFRM_COLOR+"22"}})," △ A′B′C′")
+    ),
+    el("p",{style:{color:"#14233a",fontSize:11,marginTop:10,fontFamily:"monospace",textAlign:"center"}},"sin · cos · tan · sqrt · abs · log · exp · pi · e")
+  );
+}
+
+const root=ReactDOM.createRoot(document.getElementById("root"));
+root.render(React.createElement(App));
+</script>
+</body>
+</html>
